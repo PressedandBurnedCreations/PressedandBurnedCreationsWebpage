@@ -874,6 +874,39 @@ body > footer {
   color: #e7d3b4;
 }
 
+#request-order {
+  border-color: var(--gold);
+  background: var(--yellow);
+  color: #13100b;
+  cursor: pointer;
+}
+
+#order-request-dialog {
+  width: min(440px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  padding: 20px;
+  border: 1px solid var(--gold);
+  border-radius: 12px;
+  background: #15110d;
+  color: var(--cream);
+}
+
+#order-request-dialog::backdrop { background: #000a; }
+#order-request-dialog h2 { color: var(--yellow); }
+#order-request-form label { display: block; margin: 12px 0; }
+#order-request-form input {
+  display: block;
+  width: 100%;
+  padding: 8px;
+  margin-top: 4px;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: #221608;
+  color: var(--cream);
+  font: inherit;
+}
+#order-request-dialog button { margin: 8px 4px 0 0; padding: 8px 12px; }
+
 .clear-cart {
   border: 1px solid var(--gold);
   background: #221608;
@@ -1438,17 +1471,13 @@ body > footer {
       <span id="cart-subtotal-value">$0.00</span>
     </div>
 
-    <p class="cart-note">
-      Your selections are saved in this browser.
-      No order has been placed, and checkout
-      is not available yet.
-    </p>
+    <p class="cart-note">Request priced stickers for shipping. We’ll confirm shipping and your final total before payment.</p>
 
     <button
+      id="request-order"
       class="checkout-disabled"
-      type="button"
-      disabled>
-      🔒 CHECKOUT COMING SOON
+      type="button">
+      Request Order
     </button>
 
     <button id="clear-cart" class="clear-cart" type="button">
@@ -1456,6 +1485,20 @@ body > footer {
     </button>
   </div>
 </aside>
+
+<dialog id="order-request-dialog" aria-labelledby="order-request-title">
+  <h2 id="order-request-title">Request Order</h2>
+  <form id="order-request-form">
+    <p id="order-request-subtotal"></p>
+    <label>Name <input name="name" autocomplete="name" maxlength="100" required></label>
+    <label>Email <input name="email" type="email" autocomplete="email" maxlength="254" required></label>
+    <label>Shipping ZIP code <input name="zip" autocomplete="postal-code" maxlength="10" pattern="[0-9]{5}(-[0-9]{4})?" required></label>
+    <div id="order-request-verification"></div>
+    <button id="send-order-request" type="submit" disabled>Send Request</button>
+  </form>
+  <p id="order-request-status" role="status"></p>
+  <button id="close-order-request" type="button">Close</button>
+</dialog>
 
 <!-- CART NOTIFICATION -->
 
@@ -2100,6 +2143,7 @@ body > footer {
   // Close the shopping cart using Escape.
   // Keep keyboard focus within whichever dialog is open.
   document.addEventListener("keydown", function (event) {
+    if (document.getElementById("order-request-dialog").open) return;
     if (event.key === "Escape" && !drawer.hidden) {
       closeCart();
       return;
@@ -2221,7 +2265,11 @@ body > footer {
           description: typeof item.description === "string" ? item.description : "",
           image: image.href,
           sizes: [...prices.keys()],
-          prices
+          prices,
+          catalogId: typeof item.id === "string" ? item.id : "",
+          orderSizes: new Map((Array.isArray(item.sizes) ? item.sizes : [])
+            .filter(size => typeof size?.label === "string" && size.price > 0)
+            .map(size => [size.label.trim(), size.label]))
         };
       }
     } catch (error) {
@@ -2234,6 +2282,143 @@ body > footer {
     updateBadge();
     if (!drawer.hidden) renderCart();
   }
+
+  const requestDialog = document.getElementById("order-request-dialog");
+  const requestForm = document.getElementById("order-request-form");
+  const requestStatus = document.getElementById("order-request-status");
+  const sendRequest = document.getElementById("send-order-request");
+  const closeRequest = document.getElementById("close-order-request");
+  let widgetId;
+  let token = "";
+  let sending = false;
+  let previousRequest = {};
+  let turnstileScript;
+
+  function loadVerification() {
+    if (window.turnstile) return Promise.resolve();
+    if (!turnstileScript) {
+      turnstileScript = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+        script.onload = resolve;
+        script.onerror = () => {
+          script.remove();
+          reject(new Error("Verification could not load. Please try again."));
+        };
+        document.head.append(script);
+      }).catch(error => {
+        turnstileScript = undefined;
+        throw error;
+      });
+    }
+    return turnstileScript;
+  }
+
+  function requestItems() {
+    return cart.map(item => ({
+      productId: products[item.id]?.catalogId,
+      size: products[item.id]?.orderSizes?.get(item.size),
+      quantity: item.quantity
+    }));
+  }
+
+  function updateVerification(value) {
+    token = value;
+    sendRequest.disabled = sending || !token;
+  }
+
+  document.getElementById("request-order").addEventListener("click", async () => {
+    const items = requestItems();
+    if (!items.length || items.some(item => !item.productId || !item.size)) {
+      showToast("Add priced stickers and remove any sample listings before requesting an order.");
+      return;
+    }
+    if (items.length > 20 || items.some(item => item.quantity > 99)) {
+      showToast("A request can include up to 20 selections and 99 stickers per selection.");
+      return;
+    }
+    requestForm.hidden = false;
+    requestStatus.textContent = "";
+    document.getElementById("order-request-subtotal").textContent =
+      "Sticker subtotal " + document.getElementById("cart-subtotal-value").textContent;
+    requestDialog.showModal();
+    try {
+      await loadVerification();
+      if (!requestDialog.open) return;
+      if (widgetId !== undefined) {
+        window.turnstile.reset(widgetId);
+        return;
+      }
+      widgetId = window.turnstile.render("#order-request-verification", {
+        sitekey: "0x4AAAAAAGq5FXTFRQtFg-Pz",
+        action: "sticker_order",
+        size: "flexible",
+        callback: value => {
+          requestStatus.textContent = "";
+          updateVerification(value);
+        },
+        "expired-callback": () => updateVerification(""),
+        "error-callback": () => {
+          updateVerification("");
+          requestStatus.textContent = "Verification could not finish. Close this form and try again.";
+        }
+      });
+    } catch (error) {
+      requestStatus.textContent = error.message;
+    }
+  });
+
+  closeRequest.addEventListener("click", () => requestDialog.close());
+  requestDialog.addEventListener("cancel", event => {
+    if (sending) event.preventDefault();
+  });
+  requestDialog.addEventListener("close", () => updateVerification(""));
+
+  requestForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (sending || !token) return;
+    const fields = new FormData(requestForm);
+    const order = {
+      name: fields.get("name").trim(),
+      email: fields.get("email").trim(),
+      zip: fields.get("zip").trim(),
+      items: requestItems()
+    };
+    const signature = JSON.stringify(order);
+    if (signature !== previousRequest.signature) {
+      previousRequest = { signature, id: crypto.randomUUID() };
+    }
+    sending = true;
+    sendRequest.disabled = closeRequest.disabled = true;
+    requestStatus.textContent = "Sending your request…";
+
+    try {
+      const response = await fetch(new URL("/api/sticker-order-request", endpoint), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...order, requestId: previousRequest.id, turnstileToken: token }),
+        signal: AbortSignal.timeout(15000)
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || !result.id) {
+        requestStatus.textContent = result.error || "Could not send the request. Please try again.";
+        return;
+      }
+      requestStatus.textContent = "Request received. We’ll email you to confirm shipping and your final total before payment.";
+      requestForm.hidden = true;
+      requestForm.reset();
+      previousRequest = {};
+      cart = [];
+      saveCart();
+    } catch {
+      requestStatus.textContent = "Could not confirm delivery. Please retry with the same details.";
+    } finally {
+      sending = false;
+      closeRequest.disabled = false;
+      updateVerification("");
+      if (!requestForm.hidden && widgetId !== undefined) window.turnstile.reset(widgetId);
+    }
+  });
 
   initializeNotice();
   initializeFlames();
